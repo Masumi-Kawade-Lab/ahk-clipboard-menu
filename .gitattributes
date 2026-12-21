@@ -1,0 +1,5 @@
+# AutoHotkey スクリプトは UTF-8（BOM 付き）・CRLF のまま扱う
+*.ahk text eol=crlf
+*.ini text eol=crlf
+*.txt text eol=crlf
+*.md  text eol=lf

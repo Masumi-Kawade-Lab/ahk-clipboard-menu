@@ -1,0 +1,27 @@
+# ===== 個人情報・個人データは Git に入れない =====
+# 個人設定（住所・メール・パス・DeepL API キーなど）
+AutoHotkeyUX_*.ini
+# ただし書き方の見本（.txt・ダミー値のみ）は入れる
+!AutoHotkeyUX_ini_template.txt
+
+# クリップボード履歴（コピーした内容がそのまま入る）
+clip_history.txt
+
+# ログ・一時ファイル
+*.log
+*.flag
+
+# 古い版・退避ファイル
+*_OLD.ahk
+*.bak
+*~
+
+# 実行ファイル（コンパイルしたもの）
+*.exe
+
+# OS / エディタ
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
