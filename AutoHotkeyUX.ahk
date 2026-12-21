@@ -1200,8 +1200,8 @@ ShowTemplateMenu() {
     textConversionMenu.Add("■行ソート(逆順)(&P)", (*) => ApplyTextConversion("sort_reverse"))
     textConversionMenu.Add("■行ソート(重複行削除)(&Q)", (*) => ApplyTextConversion("sort_unique"))
     textConversionMenu.Add("■行頭に連番追加(&R)", (*) => ApplyTextConversion("add_line_number"))
-    textConversionMenu.Add("■改行整形(36文字)(&S)", (*) => ApplyTextConversion("format_line_36"))
-    textConversionMenu.Add("■改行整形(36文字+ぶら下げ)(&T)", (*) => ApplyTextConversion("format_line_36_hanging"))
+    textConversionMenu.Add("■改行整形（文字数を指定して折り返し）(&S)", (*) => ApplyTextConversion("wrap_width"))
+    textConversionMenu.Add("■改行整形（文ごとに改行：。 / ピリオド）(&T)", (*) => ApplyTextConversion("split_sentences"))
     textConversionMenu.Add("■HTML エスケープ(&U)", (*) => ApplyTextConversion("html_escape"))
     textConversionMenu.Add()  ; 区切り線
     
@@ -1657,6 +1657,14 @@ CleanupDictation(text) {
 
 ; テキスト変換・修飾の適用
 ApplyTextConversion(conversionType) {
+    ; 追加の入力が要る変換は、切り取る前に聞く（キャンセルしたら何もしない）
+    arg := ""
+    if (conversionType = "wrap_width") {
+        arg := AskWrapWidth()
+        if (arg = 0)
+            return
+    }
+
     ; 選択された文字列を切り取って取得
     text := GetSelectedText(&saved, true)
     if (text == "") {
@@ -1666,7 +1674,7 @@ ApplyTextConversion(conversionType) {
     }
     
     ; テキスト変換を適用
-    convertedText := ConvertText(text, conversionType)
+    convertedText := ConvertText(text, conversionType, arg)
     if (convertedText != "") {
         PasteText(convertedText)  ; 変換結果を貼り付け（クリップボードには変換結果が残る）
     } else {
@@ -1680,7 +1688,7 @@ ApplyTextConversion(conversionType) {
 }
 
 ; テキスト変換処理
-ConvertText(text, conversionType) {
+ConvertText(text, conversionType, arg := "") {
     try {
         switch conversionType {
             case "quote":
@@ -1719,10 +1727,10 @@ ConvertText(text, conversionType) {
                 return SortLines(text, "U")
             case "add_line_number":
                 return AddLineNumbers(text)
-            case "format_line_36":
-                return FormatLines(text, 36)
-            case "format_line_36_hanging":
-                return FormatLinesWithHanging(text, 36)
+            case "wrap_width":
+                return FormatLines(text, arg)
+            case "split_sentences":
+                return SplitSentencesToLines(text)
             case "html_escape":
                 return HtmlEscape(text)
             case "custom_replace":
@@ -1854,9 +1862,27 @@ AddLineNumbers(text) {
     return Join(numberedLines, "`n")
 }
 
-; 改行整形
+; 折り返し文字数を聞く（前回の値を初期値にする）。キャンセル・不正な値は 0
+AskWrapWidth() {
+    static last := 80
+    ib := InputBox("1行の文字数を入力してください（折り返す文字数）。", "改行整形", "w320 h130", last)
+    if (ib.Result != "OK")
+        return 0
+    v := Trim(ib.Value)
+    ; 全角数字も受け付ける
+    v := ConvertToHalfWidth(v)
+    if !RegExMatch(v, "^\d+$") || Integer(v) < 1 || Integer(v) > 1000 {
+        ToolTip("1〜1000 の整数を入力してください。")
+        SetTimer(RemoveToolTip, -2000)
+        return 0
+    }
+    last := Integer(v)
+    return last
+}
+
+; 改行整形（指定した文字数で折り返す。もとの改行はそのまま残す）
 FormatLines(text, width) {
-    lines := StrSplit(text, "`n")
+    lines := StrSplit(StrReplace(text, "`r`n", "`n"), "`n", "`r")
     formattedLines := []
     for line in lines {
         if (StrLen(line) <= width) {
@@ -1865,50 +1891,92 @@ FormatLines(text, width) {
             ; 指定文字数で改行
             pos := 1
             while (pos <= StrLen(line)) {
-                endPos := Min(pos + width - 1, StrLen(line))
-                formattedLines.Push(SubStr(line, pos, endPos - pos + 1))
-                pos := endPos + 1
+                formattedLines.Push(SubStr(line, pos, width))
+                pos += width
             }
         }
     }
-    return Join(formattedLines, "`n")
+    return Join(formattedLines, "`r`n")
 }
 
-; 改行整形（ぶら下げ）
-FormatLinesWithHanging(text, width) {
-    lines := StrSplit(text, "`n")
-    formattedLines := []
-    hangingChars := ",.,、,。,，,．,？,！,）,」,』,!,),?,\,"
-    hangingArray := StrSplit(hangingChars, ",")
-    
+; 改行整形（文ごと）
+;   1) 改行をすべて詰める（英字どうしがつながるときだけ空白を1つ入れる）
+;   2) 「。」「！」「？」のあと、および英文のピリオド（. ! ?）のあとで改行する
+;   ・英文のピリオドは「後ろが空白または文末」のときだけ区切りとみなす
+;     → 3.14 や v1.2 のように数字の途中の点では改行しない
+;   ・Mr. Dr. e.g. i.e. などの略語、J. Smith のようなイニシャル、
+;     ピリオドのあとが小文字で続くとき（etc. and ...）も区切らない
+;   ・区切り記号のあとに閉じかっこ・閉じ引用符（」』）)"' など）が続くときは、それも同じ行に含める
+SplitSentencesToLines(text) {
+    ; --- 1) 改行を詰める ---
+    lines := StrSplit(StrReplace(text, "`r`n", "`n"), "`n", "`r")
+    joined := ""
     for line in lines {
-        if (StrLen(line) <= width) {
-            formattedLines.Push(line)
-        } else {
-            ; 指定文字数で改行（ぶら下げ文字を考慮）
-            pos := 1
-            while (pos <= StrLen(line)) {
-                endPos := Min(pos + width - 1, StrLen(line))
-                chunk := SubStr(line, pos, endPos - pos + 1)
-                
-                ; ぶら下げ文字がある場合は次の文字まで含める
-                if (endPos < StrLen(line)) {
-                    nextChar := SubStr(line, endPos + 1, 1)
-                    for hanging in hangingArray {
-                        if (nextChar = hanging) {
-                            chunk .= nextChar
-                            endPos++
-                            break
-                        }
-                    }
-                }
-                
-                formattedLines.Push(chunk)
-                pos := endPos + 1
-            }
-        }
+        line := Trim(line, " `t　")
+        if (line = "")
+            continue
+        if (joined != "" && RegExMatch(SubStr(joined, -1), "^[\x21-\x7E]$") && RegExMatch(line, "^[\x21-\x7E]"))
+            joined .= " "  ; 英語どうしの行が連続するときは空白でつなぐ
+        joined .= line
     }
-    return Join(formattedLines, "`n")
+    if (joined = "")
+        return ""
+
+    ; --- 2) 文の区切りで分ける ---
+    closers := "[」』）)\]`"'”’]*"
+    pattern := "(?:[。！？]+" closers "|[.!?]+" closers "(?=\s|$))"
+    abbrevs := Map("mr", 1, "mrs", 1, "ms", 1, "dr", 1, "prof", 1, "sr", 1, "jr", 1
+        , "st", 1, "vs", 1, "e.g", 1, "i.e", 1, "cf", 1)
+    numberLabels := Map("no", 1, "fig", 1, "vol", 1, "p", 1, "pp", 1, "ch", 1, "sec", 1)
+
+    sentences := []
+    start := 1
+    pos := 1
+    while RegExMatch(joined, pattern, &m, pos) {
+        endPos := m.Pos + m.Len
+        mark := m[0]
+        pos := endPos
+        ; 英文のピリオド（. 1つだけ）は略語などを除外
+        if (RegExMatch(mark, "^\.[^.!?]*$") && IsNotSentenceEnd(joined, m.Pos, endPos, abbrevs, numberLabels))
+            continue
+        ; 「行く。」と言った。のように、閉じかっこの直後に文が続くときは区切らない
+        if (RegExMatch(mark, "[」』）]$")
+            && RegExMatch(SubStr(joined, endPos, 4), "^(と(言|思|い|し|も|は|か|の|す)|って|という|など|[のをにはが、，])"))
+            continue
+        piece := Trim(SubStr(joined, start, endPos - start), " `t　")
+        if (piece != "")
+            sentences.Push(piece)
+        start := endPos
+        while (SubStr(joined, start, 1) = " " || SubStr(joined, start, 1) = "`t" || SubStr(joined, start, 1) = "　")
+            start++
+        pos := start
+    }
+    rest := Trim(SubStr(joined, start), " `t　")
+    if (rest != "")
+        sentences.Push(rest)
+    return Join(sentences, "`r`n")
+}
+
+; ピリオドが「文末ではない」と判断できるか（略語・イニシャル・数字ラベル・後ろが小文字）
+IsNotSentenceEnd(s, dotPos, endPos, abbrevs, numberLabels) {
+    prev := SubStr(s, 1, dotPos - 1)
+    next := Trim(SubStr(s, endPos, 3), " `t")
+    nextCh := SubStr(next, 1, 1)
+    ; ピリオドの後ろが小文字で続くなら文は続いている
+    if RegExMatch(nextCh, "^[a-z]$")
+        return true
+    if RegExMatch(prev, "([A-Za-z][A-Za-z.]*)$", &w) {
+        word := StrLower(w[1])
+        if abbrevs.Has(word)
+            return true
+        ; J. Smith のような 1 文字のイニシャル
+        if (StrLen(w[1]) = 1 && RegExMatch(w[1], "^[A-Z]$") && RegExMatch(nextCh, "^[A-Z]$"))
+            return true
+        ; No. 5 / Fig. 3 のように番号が続くもの
+        if numberLabels.Has(word) && RegExMatch(nextCh, "^\d$")
+            return true
+    }
+    return false
 }
 
 ; HTML エスケープ
